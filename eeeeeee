@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# EXE Runner for Chromebook
+# Installs Wine inside the ChromeOS Linux container and adds an "EXE Runner"
+# app, so .exe and .msi files can be opened straight from the Files app.
+#
+# Usage:
+#   bash install.sh             install
+#   bash install.sh --uninstall remove EXE Runner (keeps Wine and your programs)
+
+set -euo pipefail
+
+BIN_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/applications"
+RUNNER="$BIN_DIR/exe-runner"
+DESKTOP="$APP_DIR/exe-runner.desktop"
+
+say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+warn() { printf '\n\033[1;33m!!  %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31mXX  %s\033[0m\n' "$*"; exit 1; }
+
+if [ "${1:-}" = "--uninstall" ]; then
+  rm -f "$RUNNER" "$DESKTOP"
+  command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
+  say "EXE Runner removed. Wine is still installed (remove it with: sudo apt remove 'wine*')."
+  say "Your Windows programs are still in ~/.wine (delete that folder to remove them)."
+  exit 0
+fi
+
+# ---- 1. Sanity checks -------------------------------------------------------
+[ "$(id -u)" -ne 0 ] || die "Run this as your normal user, not with sudo. It will ask for sudo when needed."
+command -v apt-get >/dev/null || die "This needs the ChromeOS Linux environment (Debian). Turn it on in Settings > Advanced > Developers > Linux development environment."
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "x86_64" ]; then
+  die "Your Chromebook has an ARM processor ($ARCH). Wine can only run Windows programs on Intel/AMD Chromebooks.
+    See the README for ARM options (Box64 + Wine, or a cloud PC)."
+fi
+
+# ---- 2. Install Wine ---------------------------------------------------------
+say "Enabling 32-bit packages (many Windows programs and installers are 32-bit)..."
+sudo dpkg --add-architecture i386
+
+say "Updating package lists..."
+sudo apt-get update
+
+say "Installing Wine and helpers (this can take 5-10 minutes)..."
+sudo apt-get install -y --install-recommends wine wine64 wine32 zenity desktop-file-utils
+
+command -v wine >/dev/null || die "Wine did not install correctly. Scroll up to see the error."
+
+# ---- 3. Install the launcher --------------------------------------------------
+say "Installing the EXE Runner launcher..."
+mkdir -p "$BIN_DIR" "$APP_DIR" "$HOME/.cache/exe-runner"
+
+cat > "$RUNNER" <<'RUNNER_EOF'
+#!/usr/bin/env bash
+# EXE Runner: opens a Windows .exe / .msi / .bat file with Wine.
+LOG_DIR="$HOME/.cache/exe-runner"
+LOG="$LOG_DIR/last-run.log"
+mkdir -p "$LOG_DIR"
+
+file="${1:-}"
+
+# No file given (launched from the app list): let the user pick one.
+if [ -z "$file" ]; then
+  file="$(zenity --file-selection \
+      --title="EXE Runner - choose a Windows program" \
+      --filename="$HOME/" \
+      --file-filter="Windows programs | *.exe *.EXE *.msi *.MSI *.bat *.BAT" \
+      --file-filter="All files | *")" || exit 0
+fi
+
+if [ ! -f "$file" ]; then
+  zenity --error --title="EXE Runner" \
+    --text="Can't find:\n$file\n\nIf it's in your ChromeOS Downloads, right-click the Downloads folder in Files and choose \"Share with Linux\", or move the file into \"Linux files\"." 2>/dev/null
+  exit 1
+fi
+
+case "${file,,}" in
+  *.msi) cmd=(wine msiexec /i "$file") ;;
+  *.bat|*.cmd) cmd=(wine cmd /c "$file") ;;
+  *) cmd=(wine "$file") ;;
+esac
+
+# Many programs expect to start in their own folder.
+cd "$(dirname "$file")" || true
+
+{
+  echo "=== $(date) ==="
+  echo "Running: ${cmd[*]}"
+} > "$LOG"
+
+export WINEDEBUG="${WINEDEBUG:--all}"
+"${cmd[@]}" >>"$LOG" 2>&1
+status=$?
+
+if [ $status -ne 0 ]; then
+  zenity --question --title="EXE Runner" \
+    --text="The program exited with an error (code $status).\n\nSome Windows programs don't work under Wine, especially games with anti-cheat and apps that need special drivers.\n\nShow the error log?" \
+    --ok-label="Show log" --cancel-label="Close" 2>/dev/null \
+    && zenity --text-info --title="EXE Runner log" --filename="$LOG" --width=700 --height=500 2>/dev/null
+fi
+exit $status
+RUNNER_EOF
+chmod +x "$RUNNER"
+
+cat > "$DESKTOP" <<DESKTOP_EOF
+[Desktop Entry]
+Type=Application
+Name=EXE Runner
+GenericName=Windows Program Launcher
+Comment=Run Windows .exe and .msi files with Wine
+Exec=$RUNNER %f
+Icon=wine
+Terminal=false
+Categories=Utility;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/x-msdos-program;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;application/x-bat;
+DESKTOP_EOF
+
+update-desktop-database "$APP_DIR" 2>/dev/null || true
+for mt in application/x-ms-dos-executable application/x-msdownload application/vnd.microsoft.portable-executable application/x-msi; do
+  xdg-mime default exe-runner.desktop "$mt" 2>/dev/null || true
+done
+
+# ---- 4. First-time Wine setup ------------------------------------------------
+say "Setting up Wine for the first time (a window may pop up - that's normal)..."
+WINEDEBUG=-all wineboot --init >/dev/null 2>&1 || warn "Wine first-time setup reported a problem; it will retry on first use."
+
+say "Done!"
+cat <<'DONE'
+
+  How to use it:
+    * In the ChromeOS Files app, right-click a .exe or .msi file
+      -> "Open with" -> "EXE Runner".
+    * Or open "EXE Runner" from your app launcher (Linux apps folder)
+      and pick a file.
+
+  Tip: Files must be in "Linux files", or in a folder you've shared with
+  Linux (right-click the folder -> "Share with Linux").
+
+  Installed programs appear in ~/.wine/drive_c/Program Files.
+
+DONE
